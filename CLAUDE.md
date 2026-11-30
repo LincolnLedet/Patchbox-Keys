@@ -133,6 +133,20 @@ instrument, and serves the web control panel.
 - **Config:** `~/.config/pianoteq-pad/config.json` (atomic write on every change)
 - **Web UI:** `http://patchbox.local:8080` / `http://192.168.0.59:8080` /
   `http://172.24.1.1:8080` (hotspot)
+- **Web assets:** plain HTML/CSS/JS in **`~/.local/bin/web/`**
+  (`index.html`, `styles.css`, `app.js`) — no framework, no build step, no CDN, so
+  it works offline on the field hotspot. padmap serves them via `read_static()`,
+  which **caches each file in RAM by mtime** (a page load costs no SD reads after
+  the first hit) and blocks path traversal. `Cache-Control: max-age=3600` on
+  css/js, `no-cache` on index.html. Editing a web file just needs a browser
+  refresh (mtime changes → cache reloads); no padmap restart required.
+- **Layout:** pads *select* the sound (tap to activate, ✎ to assign); a **control
+  card below each keyboard's grid** shows the active sound with **large touch
+  sliders** — full-width Volume, plus (Pianoteq only) a big Reverb slider with
+  **Auto (preset)** / **Dry / Off** buttons. The 6 s auto-refresh is suppressed
+  while a slider is being dragged or the assign sheet is open, so it never yanks a
+  control mid-adjust. To trim a non-active sound, tap it first (trims follow the
+  sound, so this is lossless).
 
 **JACK MIDI topology** (pure JACK, no ALSA-seq routing):
 ```
@@ -145,6 +159,15 @@ A background thread checks connections every 60 s and calls `jack_connect`
 only when a connection is actually missing (avoids the xruns that batching
 26 blind jack calls every 15s caused). Uses `rtmidi.API_UNIX_JACK` so the
 virtual ports appear directly in JACK (not ALSA-seq).
+
+**Hardware keyboards are matched by JACK alias keyword** in `_find_capture_port()`:
+the **top/Akai** keyboard is whatever `system:midi_capture_*` alias contains `MPK`;
+the **bottom** keyboard matches `KeyStudio` **or** `CASIO` (the original Casio was
+swapped for a **KeyStudio** USB controller — either name works, so reconnecting the
+Casio still lands on the bottom path). To add/swap a bottom keyboard, run
+`jack_lsp -A | grep -i midi_capture` to read its alias and add the keyword to that
+`_find_capture_port(...)` call. Everything downstream keys off "casio", so a new
+bottom keyboard needs no other change.
 
 **Pad layout** (MPK pads remapped to notes 100–107 via SysEx):
 | Row | Notes | Default |
@@ -185,6 +208,90 @@ sometimes play at the patch's own (loud) level — and pressing the same pad aga
 so a newer switch — or a triple-tap fade — supersedes it. Zyn and FluidR3 do
 *not* reset (CC7 survives), but they get the same treatment harmlessly.
 
+**Per-preset reverb (Pianoteq only):** the active Pianoteq sound's control card
+has a big **Reverb** slider (0–100 %) with **Auto (preset)** / **Dry / Off**
+buttons, stored in `preset_reverb`
+keyed by `type:preset` (follows the sound between pads, like `preset_gains`).
+`POST /api/reverb {pad, reverb}` — `reverb: null` clears the override.
+- **Auto (key absent)** = leave the preset's own authored reverb alone
+  (`loadPreset` restores it anyway). This is the default; nothing is overridden
+  until you touch the slider.
+- **0 %** → `reverb_switch = Off` (fully dry). **1–100 %** → `reverb_switch = On`
+  with `reverb_mix` mapped linearly to **−40…0 dB** (so **55 % ≈ the factory
+  −18 dB**). Written via JSON-RPC `setParameters` using the `text` field
+  (`{"id":"reverb_mix","text":"-30.0"}`); the numeric/`normalizedValue` forms are
+  ignored for these params.
+- Clearing to Auto on the active pad re-runs `activate_pad` (reloads the preset)
+  so the authored reverb comes back.
+
+**Per-preset tone params (Pianoteq only):** the active Pianoteq card also has a
+collapsible **Tone** panel with big sliders for the broadly-useful, *unlocked*
+params — **Dynamics, Condition, Stereo Width, Damper/Pedal/Key-release Noise**
+(`PIANOTEQ_TONE`). Stored in `preset_params` `{key: {param_id: 0-100}}`; absent
+id = Auto (slider sits at the preset's authored value). `POST /api/pianoteq_param
+{pad, id, value|null}`; `GET /api/pianoteq_params` returns the loaded preset name
+and, for each allowlisted param **present AND unlocked** on it, the live
+normalized value / display text / unit.
+- **Uniform mechanism:** any param is driven by its `normalized_value` (0-1 =
+  slider/100); the label shows the engine's own `text`+`unit` read back. So one
+  slider type works for everything and no per-param range table is needed.
+- **Dynamic filter:** physical-modeling params (hammer hardness, sympathetic
+  resonance, string length, unison, impedance, duplex, blooming…) are **locked**
+  on this Stage/Standard license, so they're filtered out — the panel only shows
+  what actually works. If the license is ever upgraded they appear automatically.
+- Skipped deliberately: the effect rack (`effect_N_param_M` — meaning shifts per
+  preset), `diapason` (detunes the whole instrument), pedals, mics, bounce, NFX.
+
+**Shared Pianoteq engine — the `_pt_loaded` rule.** There is ONE Pianoteq
+instance; if both keyboards are on Pianoteq pads they play the *same* loaded
+preset (whichever was activated last — `_pt_loaded`, set in `load_preset_async`).
+So all Pianoteq overrides (reverb + tone) are applied by `_apply_pianoteq_for()`
+**only when that keyboard's active preset == `_pt_loaded`** — otherwise editing
+one preset's settings would bleed onto the other's live sound. Non-loaded pads
+just store their overrides (pushed when they next become loaded). **Any future
+Pianoteq control must obey this gate.** The web UI mirrors it: the Tone panel
+renders only in the card whose preset is loaded; the other says "tap to load".
+
+**Consolidated re-apply.** Reverb + tone go out in **one** `setParameters` call
+(mixing `text` entries for reverb and `normalized_value` entries for tone), and
+are re-asserted at 0.35/0.9/1.8/3.2 s after a switch via `_reapply_pianoteq_later`
+with its **own** generation counter **`_pt_gen`** (not `_vol_gen`) — so a
+triple-tap fade, which bumps `_vol_gen` to cancel volume re-applies, never wipes
+Pianoteq settings. Verified: override wins the async-load race; the two-Pianoteq
+gate holds; triple-tapped pad keeps its tone.
+
+**Hammond organ tone (setBfree).** The organ control card has a full Hammond
+panel: nine **drawbars** (vertical sliders, 0–8, brown/white/black), a row of
+quick **registration presets**, and segmented controls for **Leslie**
+(Stop/Slow/Fast), **Percussion** (on/off, volume soft/norm, decay fast/slow),
+**Vibrato/Chorus** (Off/V1–V3/C1–C3), and **Overdrive**. Stored in
+`preset_organ` `{key: {field: value}}`; unset fields fall back to `ORGAN_DEFAULT`,
+so the organ is always deterministic (no ghost state from a previous pad — setBfree
+never resets itself). `POST /api/organ {pad, field, value}`; applied by
+`_apply_organ_for()` on organ-pad activation and at startup (no re-apply worker —
+setBfree doesn't clobber). **Everything is MIDI CC on channel 1** via `organ_out`.
+- **CRITICAL — CC only, never Program Change.** The jalv-hosted **b_synth LV2 does
+  NOT honor Program Change** — the `.pgm` program table is a *standalone*-`setBfree`
+  feature, so PCs to the LV2 are silently ignored. (An earlier version sent PCs for
+  the effects → every effect button did nothing; *that was the bug.*) CC **does**
+  reach the plugin, which is why the drawbars always worked. The default CC→function
+  map is from `setBfree -d`.
+- **Drawbars = CC 70–78**, quantized to 9 positions and **INVERSE** (fader-style):
+  `CC = round((8−d)/8 × 127)`, so CC 0 = drawbar OUT/loud, 127 = off. *Verified:
+  all-out RMS 434 vs all-in 12; drawbars scale proportionally.*
+- **Effects (`ORGAN_CC`):** Leslie = CC1 (stop 0 / slow 64 / fast 127; *0 = stopped
+  verified, >0 rotates*); Percussion enable = CC80 (0/127, *verified*); perc volume =
+  CC81 (soft 127 / norm 0); perc decay = CC82 (fast 0 / slow 127); Overdrive = CC65
+  (0/127, *verified — crest drops when on*); Vibrato = upper on/off CC31 (0/127) +
+  type knob CC92 (6 zones: V1≈10 … C3≈116). Binary functions are 0=off / 127=on.
+- **Dropped Reverb:** `reverb.mix` via CC91 misbehaves on this build (CC 127 ≈
+  silent, and higher = *less* output) — unreliable, and not a signature Hammond
+  control, so it's not exposed.
+- Not individually audio-verified (crude capture metrics; but they use the
+  documented CC functions and the CC path is proven): perc volume/decay direction,
+  vibrato type zones, Leslie slow-vs-fast *rate*. If a sub-toggle feels inverted,
+  flip the two values in `ORGAN_CC`.
+
 **Triple-tap fade-in (upper pads):** triple-tapping an upper pad (≤0.6 s between
 taps) activates that preset *and* arms a fade — the Akai keyboard is silenced
 immediately and, from the first note played, ramps 0 → dial volume over
@@ -193,8 +300,11 @@ fade is cancelled by turning the Akai volume dial, switching presets, or another
 triple-tap. Implemented with a generation counter so a stale fade thread stops
 when superseded.
 
-**HTTP API:** `GET /api/state`, `GET /api/catalog`;
-`POST /api/activate {pad}`, `POST /api/assign {pad, type, preset, name}`.
+**HTTP API:** `GET /api/state`, `GET /api/catalog`, `GET /api/pianoteq_params`;
+`POST /api/activate {pad}`, `POST /api/assign {pad, type, preset, name}`,
+`POST /api/gain {pad, gain}`, `POST /api/reverb {pad, reverb|null}`,
+`POST /api/pianoteq_param {pad, id, value|null}`,
+`POST /api/organ {pad, field, value}` (field ∈ `ORGAN_FIELDS`), `POST /api/variant {preset}`.
 
 Restart: `sudo systemctl restart padmap`
 
@@ -207,9 +317,9 @@ so the padmap web UI stays reachable in the field (no router needed).
 - **Logic:** wait up to 45 s for `wlan0` to connect to a saved network; if it
   doesn't, run `nmcli con up pb-hotspot`. If WiFi *does* connect, it does nothing.
 - **Hotspot:** NetworkManager profile `pb-hotspot` — SSID **`patchbox`**,
-  password set in the NM profile (not in this repo), AP mode,
-  `ipv4.method=shared` at **172.24.1.1/24**
-  (NM runs its own dnsmasq for DHCP).
+  password stored in the NM profile (not in this repo; set with
+  `nmcli con modify pb-hotspot wifi-sec.psk '<yourpw>'`), AP mode,
+  `ipv4.method=shared` at **172.24.1.1/24** (NM runs its own dnsmasq for DHCP).
 - **Web UI on the hotspot:** `http://172.24.1.1:8080` (padmap binds `0.0.0.0`).
 - Once the hotspot is up it stays up until reboot (it won't yank you off mid-edit
   if home WiFi reappears). The Pisound button 3 s hold still toggles it manually.

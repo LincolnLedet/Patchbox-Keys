@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pedal Control</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header><h1>Pedal Control</h1><span class="status" id="status"></span></header>
+
+<main>
+  <section class="kb">
+    <div class="kbhead">Akai <span>upper keyboard · top pads</span></div>
+    <div class="grid" id="akai-grid"></div>
+    <div class="ctl" id="akai-ctl"></div>
+  </section>
+
+  <section class="kb">
+    <div class="kbhead">Casio <span>lower keyboard · bottom pads</span></div>
+    <div class="grid" id="casio-grid"></div>
+    <div class="ctl" id="casio-ctl"></div>
+  </section>
+
+  <section class="swsection">
+    <div class="swhead" id="swhead">
+      <b>Steinway D</b> <span id="swarrow">▾</span>
+    </div>
+    <div class="swbody" id="swbody">
+      <div>
+        <div class="swgroup">NY STEINWAY D</div>
+        <div class="swchips" id="ny-chips"></div>
+      </div>
+      <div>
+        <div class="swgroup">HB STEINWAY D</div>
+        <div class="swchips" id="hb-chips"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="overlay" id="overlay">
+  <div class="sheet">
+    <h2 id="stitle">Assign Pad</h2>
+    <input id="search" placeholder="Search presets…" autocomplete="off">
+    <div class="plist" id="plist"></div>
+    <div class="row">
+      <button class="btn clr" id="clearbtn">Clear pad</button>
+      <button class="btn" id="cancelbtn">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

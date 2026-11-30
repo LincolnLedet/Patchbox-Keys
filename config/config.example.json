@@ -1,10 +1,10 @@
 {
   "akai_pad": "105",
   "casio_pad": "101",
-  "akai_vol": 127,
-  "casio_vol": 79,
+  "akai_vol": 100,
+  "casio_vol": 93,
   "preset_gains": {
-    "setbfree:Hammond Organ": 115,
+    "setbfree:Hammond Organ": 59,
     "pianoteq:W2 JazzRock Warm": 80,
     "pianoteq:MKI Basic Mono": 110,
     "bristol:1": 42,
@@ -21,6 +21,23 @@
     "pianoteq:NY Steinway D Chamber Recording": 110,
     "fluid:48": 200
   },
+  "preset_reverb": {},
+  "preset_params": {},
+  "preset_organ": {
+    "setbfree:Hammond Organ": {
+      "drawbars": [
+        8,
+        8,
+        8,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  },
   "pads": {
     "107": {
       "type": "bristol",
@@ -29,8 +46,8 @@
     },
     "104": {
       "type": "zyn",
-      "preset": "/usr/share/zynaddsubfx/banks/Strings/0001-Saw Strings 1.xiz",
-      "name": "Saw Strings"
+      "preset": "/usr/share/zynaddsubfx/banks/Pads/0002-sin2x  pad.xiz",
+      "name": "sin2x  pad"
     },
     "105": {
       "type": "fluid",
@@ -59,7 +76,7 @@
     },
     "103": {
       "type": "pianoteq",
-      "preset": "HB Steinway D Mono",
+      "preset": "NY Steinway D Classical",
       "name": "HB Steinway D Warm"
     }
   }

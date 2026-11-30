@@ -67,6 +67,16 @@ DEFAULT_CONFIG = {
     # Per-preset level trim, percent (100 = unity). Keyed by "type:preset" so the
     # trim follows the SOUND, not the pad slot. Final level = dial × gain/100.
     "preset_gains": {},
+    # Per-preset reverb override for Pianoteq, 0-100 (0 = dry). Keyed like
+    # preset_gains. A key that is ABSENT means "Auto" — leave the preset's own
+    # authored reverb untouched.
+    "preset_reverb": {},
+    # Per-preset Pianoteq tone params, {key: {param_id: 0-100}} (0-100 → normalized
+    # 0-1). An absent id = "Auto". See PIANOTEQ_TONE for the exposed params.
+    "preset_params": {},
+    # Per-preset Hammond organ registration + effects, {key: {field: value}}.
+    # Unset fields fall back to ORGAN_DEFAULT. See ORGAN_FIELDS.
+    "preset_organ": {},
     "pads": {
         # Akai top row — controls what Akai keyboard plays
         "107": {"type": "pianoteq", "preset": "",                  "name": "Piano"},
@@ -133,8 +143,15 @@ def pianoteq_rpc(method, params=None):
         return {"error": str(e)}
 
 
+# The single shared Pianoteq engine's currently-loaded preset name. Set here so
+# every load path (activate_pad, /api/variant, startup) funnels through it; used
+# to gate per-preset Pianoteq overrides (see _apply_pianoteq_for).
+_pt_loaded = None
+
 def load_preset_async(preset_name):
+    global _pt_loaded
     if preset_name:
+        _pt_loaded = preset_name
         threading.Thread(
             target=pianoteq_rpc,
             args=("loadPreset",),
@@ -310,8 +327,9 @@ def _jack_ports():
         return set()
 
 
-def _find_capture_port(keyword):
-    """Return system:midi_capture_N whose JACK alias contains keyword."""
+def _find_capture_port(*keywords):
+    """Return system:midi_capture_N whose JACK alias contains any of keywords
+    (case-insensitive). Lets a keyboard be matched by several possible names."""
     try:
         out = subprocess.run(['jack_lsp', '-A'], capture_output=True, text=True, timeout=3).stdout
     except Exception:
@@ -321,7 +339,7 @@ def _find_capture_port(keyword):
         if not line.startswith(' '):
             stripped = line.strip()
             cur = stripped if stripped.startswith('system:midi_capture_') else None
-        elif cur and keyword.lower() in line.lower():
+        elif cur and any(k.lower() in line.lower() for k in keywords):
             return cur
     return None
 
@@ -335,7 +353,8 @@ def maintain_connections():
 
             wanted = [
                 (_find_capture_port('MPK'),   "padmap_akai:padmap_akai"),
-                (_find_capture_port('CASIO'), "padmap_casio:padmap_casio"),
+                # bottom keyboard: KeyStudio (current) or CASIO (if reconnected)
+                (_find_capture_port('KeyStudio', 'CASIO'), "padmap_casio:padmap_casio"),
                 ("padmap_piano:padmap_piano", "Pianoteq:midi_in"),
                 ("padmap_organ:padmap_organ", "setBfree:control"),
                 ("padmap_zyn:padmap_zyn",     "zynaddsubfx:midi_input"),
@@ -474,6 +493,185 @@ def _reapply_volume_later(keyboard, delays=(0.35, 0.9, 1.8, 3.2)):
     threading.Thread(target=worker, daemon=True).start()
 
 
+# ── Pianoteq per-preset settings (reverb + tone) ──────────────────────────────
+# The web UI can override Pianoteq params per preset (stored like preset_gains; an
+# ABSENT key/id = "Auto" — leave the preset's authored value alone). Two stores:
+#   preset_reverb  {key: 0-100}              — reverb amount (its own UX, below)
+#   preset_params  {key: {param_id: 0-100}}  — generic tone params (0-100 → norm)
+# IMPORTANT: there is ONE shared Pianoteq engine, so overrides may only be pushed
+# when this keyboard's active preset is the one actually loaded (_pt_loaded);
+# otherwise we'd write one preset's settings onto the other. Everything Pianoteq
+# goes out in a single setParameters call.
+
+# Curated, broadly-available tone params (id → label). The UI shows only the ones
+# PRESENT and UNLOCKED on the loaded instrument (physical-modeling params are
+# locked on Stage/Standard licenses), so listing a superset here is safe.
+PIANOTEQ_TONE = [
+    ("dynamics",          "Dynamics"),
+    ("condition",         "Condition"),
+    ("stereo_width",      "Stereo Width"),
+    ("damper_noise",      "Damper Noise"),
+    ("pedal_noise",       "Pedal Noise"),
+    ("key_release_noise", "Key Release Noise"),
+]
+PIANOTEQ_TONE_IDS = {pid for pid, _ in PIANOTEQ_TONE}
+
+def _reverb_pairs(pct):
+    """Map a 0-100 reverb amount to Pianoteq (id, text) pairs.
+    0 = dry (Reverb Switch Off); 1-100 = On, Reverb Mix mapped linearly to
+    -40..0 dB. (mix norm spans ~-50..+50 dB: 0.32=-18dB factory, so 55% ≈ -18.)"""
+    pct = max(0, min(100, int(pct)))
+    if pct <= 0:
+        return [("reverb_switch", "Off")]
+    db = -40.0 + (pct / 100.0) * 40.0
+    return [("reverb_switch", "On"), ("reverb_mix", f"{db:.1f}")]
+
+def _pianoteq_entries(pad):
+    """setParameters entries for a pad's stored reverb + tone overrides. Reverb via
+    `text`; tone params via `normalized_value` (0-1 = slider value / 100). Empty
+    when nothing is overridden (fully Auto)."""
+    key = _preset_key(pad)
+    with _lock:
+        rev    = config.get("preset_reverb", {}).get(key)
+        params = dict(config.get("preset_params", {}).get(key, {}))
+    entries = []
+    if rev is not None:
+        entries += [{"id": pid, "text": txt} for pid, txt in _reverb_pairs(rev)]
+    for pid, val in params.items():
+        if pid in PIANOTEQ_TONE_IDS:
+            entries.append({"id": pid,
+                            "normalized_value": max(0.0, min(1.0, float(val) / 100.0))})
+    return entries
+
+def _apply_pianoteq_settings(entries):
+    """One async setParameters call with a list of ready entries."""
+    if entries:
+        threading.Thread(
+            target=pianoteq_rpc, args=("setParameters",),
+            kwargs={"params": {"list": entries}}, daemon=True,
+        ).start()
+
+def _apply_pianoteq_for(keyboard):
+    """Push this keyboard's Pianoteq reverb+tone overrides — but ONLY if its active
+    preset is the one currently loaded in the shared engine. Non-loaded pads keep
+    their stored overrides (pushed when they next become the loaded preset)."""
+    with _lock:
+        pad = config["pads"].get(config["akai_pad" if keyboard == "akai" else "casio_pad"], {})
+    if pad.get("type") != "pianoteq" or pad.get("preset") != _pt_loaded:
+        return
+    _apply_pianoteq_settings(_pianoteq_entries(pad))
+
+# Pianoteq settings are reset by the async preset load, so re-assert them a few
+# times after a switch — with their OWN generation counter (a triple-tap fade
+# bumps _vol_gen to cancel volume re-applies; Pianoteq settings must survive that).
+_pt_gen = {}
+
+def _reapply_pianoteq_later(keyboard, delays=(0.35, 0.9, 1.8, 3.2)):
+    gen = _pt_gen.get(keyboard, 0) + 1
+    _pt_gen[keyboard] = gen
+    def worker():
+        t0 = time.monotonic()
+        for d in delays:
+            rem = d - (time.monotonic() - t0)
+            if rem > 0:
+                time.sleep(rem)
+            if _pt_gen.get(keyboard) != gen:
+                return   # a newer pad switch supersedes this schedule
+            _apply_pianoteq_for(keyboard)
+    threading.Thread(target=worker, daemon=True).start()
+
+def pianoteq_tone_state():
+    """Live tone state for the web UI: the loaded preset name, and for each
+    allowlisted param that is PRESENT and UNLOCKED on it, the current normalized
+    value / display text / unit. The UI shows the Tone panel only in the card
+    whose preset == loaded."""
+    loaded = ""
+    info = pianoteq_rpc("getInfo")
+    try:
+        loaded = info["result"][0]["current_preset"]["name"]
+    except (KeyError, IndexError, TypeError):
+        pass
+    resp = pianoteq_rpc("getParameters")
+    plist = resp.get("result", []) if isinstance(resp, dict) else []
+    by_id = {x.get("id"): x for x in plist}
+    out = []
+    for pid, label in PIANOTEQ_TONE:
+        x = by_id.get(pid)
+        if not x or "(locked)" in (x.get("name") or ""):
+            continue
+        out.append({
+            "id": pid, "label": label,
+            "norm": round(float(x.get("normalized_value", 0.0)), 4),
+            "text": str(x.get("text", "")),
+            "unit": x.get("unit", ""),
+        })
+    return {"loaded": loaded, "params": out}
+
+
+# ── Hammond organ tone (setBfree) ─────────────────────────────────────────────
+# setBfree is driven live over MIDI (upper manual = channel 1, our organ_out).
+# IMPORTANT: everything is **MIDI CC** — the jalv-hosted b_synth LV2 does NOT honor
+# Program Change (the .pgm program table is a *standalone*-setBfree feature; PCs to
+# the LV2 are silently ignored — that's why the effect buttons did nothing). CC
+# does reach the plugin (the drawbars prove it), per setBfree's default CC map
+# (`setBfree -d`). All on channel 1 (0xB0).
+#   • 9 drawbars → CC 70-78, quantized to 9 positions and INVERSE (fader-style):
+#     CC 0 = drawbar OUT/loud, 127 = in/off. Verified by capture.
+#   • effects → their mapped CC. Binary functions: 0=off, 127=on (perc & overdrive
+#     verified by capture). Leslie speed-preset CC1: 0=stop (verified flat),
+#     64=slow, 127=fast. Vibrato = upper on/off (CC31) + type knob (CC92, 6 zones).
+# One shared setBfree engine; _apply_organ_for only acts for a keyboard whose
+# active pad is setbfree. Stored per preset key in preset_organ; a built-in default
+# fills any unset field so the organ is always deterministic.
+
+ORGAN_DRAWBAR_CC = list(range(70, 79))   # 16' 5⅓' 8' 4' 2⅔' 2' 1⅗' 1⅓' 1'
+ORGAN_CC = {
+    "leslie":     (1,  {"stop": 0, "slow": 64, "fast": 127}),
+    "perc":       (80, {"off": 0, "on": 127}),
+    "perc_vol":   (81, {"soft": 127, "normal": 0}),
+    "perc_decay": (82, {"fast": 0, "slow": 127}),
+    "overdrive":  (65, {"off": 0, "on": 127}),
+}
+ORGAN_VIB_CC = 92   # vibrato type knob; 6 zones across 0-127
+ORGAN_VIB_VAL = {"v1": 10, "v2": 32, "v3": 53, "c1": 74, "c2": 95, "c3": 116}
+ORGAN_FIELDS = set(ORGAN_CC) | {"drawbars", "vibrato"}
+ORGAN_DEFAULT = {
+    "drawbars": [8, 8, 8, 8, 0, 0, 0, 0, 0],   # classic full-ish jazz registration
+    "leslie": "slow", "perc": "off", "perc_vol": "soft", "perc_decay": "fast",
+    "vibrato": "off", "overdrive": "off",
+}
+
+def _organ_settings(pad):
+    """Effective organ settings for a pad: built-in default merged with the stored
+    per-preset override (so every field always has a defined value)."""
+    with _lock:
+        stored = dict(config.get("preset_organ", {}).get(_preset_key(pad), {}))
+    return {**ORGAN_DEFAULT, **stored}
+
+def _apply_organ_for(keyboard):
+    """Push this keyboard's Hammond registration + effects to setBfree, all as MIDI
+    CC on channel 1. Only if this keyboard's active pad is the organ. setBfree
+    doesn't reset itself, so no re-apply worker is needed."""
+    with _lock:
+        pad = config["pads"].get(config["akai_pad" if keyboard == "akai" else "casio_pad"], {})
+    if pad.get("type") != "setbfree":
+        return
+    st = _organ_settings(pad)
+    for i, d in enumerate(st.get("drawbars", ORGAN_DEFAULT["drawbars"])[:9]):
+        d = max(0, min(8, int(d)))
+        organ_out.send_message([0xB0, ORGAN_DRAWBAR_CC[i], round((8 - d) / 8 * 127)])
+    for field, (cc, table) in ORGAN_CC.items():
+        v = st.get(field)
+        if v in table:
+            organ_out.send_message([0xB0, cc, table[v]])
+    vib = st.get("vibrato")
+    if vib == "off":
+        organ_out.send_message([0xB0, 31, 0])                       # vibrato upper OFF
+    elif vib in ORGAN_VIB_VAL:
+        organ_out.send_message([0xB0, 31, 127])                     # vibrato upper ON
+        organ_out.send_message([0xB0, ORGAN_VIB_CC, ORGAN_VIB_VAL[vib]])  # type
+
+
 # ── Triple-tap fade-in ────────────────────────────────────────────────────────
 # Triple-tap an upper pad → activate that preset AND arm a fade: the keyboard is
 # silenced now and, from the first note played, ramps 0 → dial volume over 10 s.
@@ -552,6 +750,9 @@ def activate_pad(keyboard, note_str):
     _cancel_fade(keyboard)             # a preset switch clears any pending fade
     apply_volume(keyboard, new_type)   # carry this keyboard's volume to the new engine
     _reapply_volume_later(keyboard)    # ...and re-assert it after the preset loads
+    _apply_pianoteq_for(keyboard)      # per-preset reverb + tone (Pianoteq)
+    _reapply_pianoteq_later(keyboard)  # ...survive the async preset-load reset
+    _apply_organ_for(keyboard)         # Hammond registration + effects (setBfree)
 
     print(f"→ {keyboard}: {new_pad.get('name','?')} ({new_type})", flush=True)
 
@@ -601,281 +802,65 @@ def make_callback(keyboard):
     return on_midi
 
 
-# ── Web UI ───────────────────────────────────────────────────────────────────
+# ── Web UI (static files served from ./web) ──────────────────────────────────
+# The page is plain HTML/CSS/JS in web/ — no framework, no build, no CDN, so it
+# works offline on the field hotspot. Files are cached in RAM (by mtime) so a
+# page load costs no SD reads after the first hit.
 
-PAGE = r"""<!doctype html><html><head>
-<title>Pedal Control</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#111;color:#eee;font-family:system-ui,sans-serif;padding:16px;max-width:500px;margin:0 auto}
-h1{font-size:1.1em;color:#aaa;margin-bottom:14px}
-.kblabel{font-size:.65em;font-weight:700;letter-spacing:.12em;color:#555;
-         text-transform:uppercase;margin-bottom:6px;padding-left:2px}
-.kblabel span{font-size:.9em;color:#444;font-weight:400;margin-left:8px;text-transform:none;letter-spacing:0}
-.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px}
-.pad{background:#232323;border-radius:10px;padding:10px 6px 8px;text-align:center;
-     cursor:pointer;min-height:96px;position:relative;border:2px solid transparent;
-     user-select:none;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px}
-/* per-preset level trim */
-.lvl{width:100%;margin-top:5px;display:flex;flex-direction:column;align-items:center;gap:1px}
-.lvl input[type=range]{width:92%;height:3px;-webkit-appearance:none;appearance:none;
-  background:#3a3a3a;border-radius:2px;outline:none;cursor:pointer}
-.lvl input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
-  width:11px;height:11px;border-radius:50%;background:#8a8a8a;cursor:pointer}
-.lvl input[type=range]::-moz-range-thumb{width:11px;height:11px;border:none;
-  border-radius:50%;background:#8a8a8a;cursor:pointer}
-.pad.active .lvl input[type=range]::-webkit-slider-thumb{background:#6c6}
-.pad.active .lvl input[type=range]::-moz-range-thumb{background:#6c6}
-.lvlval{font-size:.55em;color:#666;font-variant-numeric:tabular-nums}
-.pad.active .lvlval{color:#6c6}
-.pad:active{opacity:.7}
-.pad.active{background:#1a3a1a;border-color:#4caf50}
-.pad.empty{background:#191919;border:2px dashed #333;color:#666}
-.pad.empty:hover{border-color:#4caf50;color:#8c8}
-.pad.empty .plus{font-size:1.5em;line-height:1;color:#555;font-weight:300}
-.pad.empty:hover .plus{color:#6c6}
-.pname{font-size:.82em;font-weight:600;line-height:1.2}
-.psub{font-size:.62em;color:#777;line-height:1.3;word-break:break-word}
-.pad.active .psub{color:#6c6}
-.edit{position:absolute;top:3px;right:5px;font-size:.8em;color:#888;cursor:pointer;padding:3px}
-.edit:hover{color:#fff}
-.divider{border:none;border-top:1px solid #222;margin:6px 0 12px}
-.overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.9);z-index:50;align-items:flex-end}
-.overlay.open{display:flex}
-.sheet{background:#1c1c1c;border-radius:16px 16px 0 0;width:100%;padding:16px;
-       max-height:88vh;display:flex;flex-direction:column;gap:10px}
-.sheet h2{font-size:.95em;color:#bbb}
-input{background:#272727;border:1px solid #383838;color:#eee;padding:8px 10px;
-      border-radius:8px;width:100%;font-size:.9em;outline:none}
-input:focus{border-color:#555}
-.plist{overflow-y:auto;flex:1;border-radius:8px;background:#1e1e1e}
-.pitem{padding:10px 12px;border-bottom:1px solid #252525;cursor:pointer;font-size:.85em;
-       display:flex;justify-content:space-between;align-items:center}
-.pitem:hover,.pitem:active{background:#2a2a2a}
-.bank{color:#4a4a4a;font-size:.8em;margin-left:8px;flex-shrink:0}
-.pitem.organ{color:#f5a623}
-.pitem.zyn{color:#60b8d4}
-.pitem.fluid{color:#d98a3d}
-.pitem.bristol{color:#c98ae0}
-.row{display:flex;gap:8px;margin-top:2px}
-.btn{flex:1;background:#272727;border:none;color:#bbb;padding:10px;border-radius:8px;cursor:pointer;font-size:.88em}
-.btn:hover{background:#333}
-.clr{color:#e66;background:#2c1818}
-.clr:hover{background:#3a1f1f}
-.swsection{margin-bottom:20px}
-.swhead{display:flex;justify-content:space-between;align-items:center;
-        padding:8px 10px;background:#1c1c1c;border-radius:8px;cursor:pointer;
-        font-size:.82em;color:#888;user-select:none}
-.swhead:hover{background:#242424}
-.swhead b{color:#bbb}
-.swbody{display:none;padding-top:8px;display:flex;flex-direction:column;gap:10px}
-.swbody.open{display:flex}
-.swgroup{font-size:.7em;color:#555;margin-bottom:4px;padding-left:2px}
-.swchips{display:flex;flex-wrap:wrap;gap:6px}
-.chip{background:#222;border:1px solid #333;border-radius:6px;padding:5px 9px;
-      font-size:.75em;cursor:pointer;color:#aaa;white-space:nowrap}
-.chip:hover{background:#2d2d2d;border-color:#444;color:#ddd}
-.chip.active{background:#1a3a1a;border-color:#4caf50;color:#6c6}
-</style></head><body>
-<h1>Pedal Control</h1>
-
-<div class="kblabel">Akai <span>top pads</span></div>
-<div class="grid" id="akai-grid"></div>
-
-<hr class="divider">
-
-<div class="kblabel">Casio <span>bottom pads</span></div>
-<div class="grid" id="casio-grid"></div>
-
-<div class="swsection">
-  <div class="swhead" onclick="toggleSW()">
-    <b>Steinway D</b> <span id="swarrow">▾</span>
-  </div>
-  <div class="swbody" id="swbody">
-    <div>
-      <div class="swgroup">NY STEINWAY D</div>
-      <div class="swchips" id="ny-chips"></div>
-    </div>
-    <div>
-      <div class="swgroup">HB STEINWAY D</div>
-      <div class="swchips" id="hb-chips"></div>
-    </div>
-  </div>
-</div>
-
-<div class="overlay" id="overlay">
-  <div class="sheet">
-    <h2 id="stitle">Assign Pad</h2>
-    <input id="search" placeholder="Search presets…" oninput="filter()">
-    <div class="plist" id="plist"></div>
-    <div class="row">
-      <button class="btn clr" onclick="clearPad()">Clear</button>
-      <button class="btn" onclick="closeSheet()">Cancel</button>
-    </div>
-  </div>
-</div>
-
-<script>
-let state={},catalog=[],editNote=null;
-const $=s=>document.querySelector(s);
-const esc=s=>s.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
-
-async function refresh(){
-  try{state=await fetch('/api/state').then(r=>r.json());render();}catch{}
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+_STATIC_CT = {
+    ".html": "text/html; charset=utf-8",
+    ".css":  "text/css; charset=utf-8",
+    ".js":   "application/javascript; charset=utf-8",
+    ".ico":  "image/x-icon",
 }
+_static_cache = {}   # name -> (mtime, bytes)
 
-function typeLabel(p){
-  if(!p||!p.type) return '—';
-  if(p.type==='setbfree') return 'Organ';
-  if(p.type==='zyn') return p.name||'Zyn';
-  if(p.type==='fluid') return p.name||'Sampled';
-  if(p.type==='bristol') return p.name||'Odyssey';
-  return p.preset||p.name||'—';
-}
-
-function renderGrid(gridId, notes, activePad){
-  $(gridId).innerHTML=notes.map(n=>{
-    const p=(state.pads||{})[n]||{};
-    const active=activePad===n;
-    const empty=!p.type;
-    const cls='pad'+(active?' active':'')+(empty?' empty':'');
-    // Empty pad → tapping opens the editor (nothing to activate yet).
-    const onTap=empty?`openEdit('${n}')`:`tap('${n}')`;
-    if(empty){
-      return `<div class="${cls}" onclick="${onTap}">
-        <div class="plus">+</div>
-        <div class="psub">Add sound</div>
-      </div>`;
-    }
-    const g=padGain(p);
-    return `<div class="${cls}" onclick="${onTap}">
-      <span class="edit" onclick="event.stopPropagation();openEdit('${n}')">&#9998;</span>
-      <div class="pname">${p.name||('Pad '+(parseInt(n)-99))}</div>
-      <div class="psub">${typeLabel(p)}</div>
-      <div class="lvl" onclick="event.stopPropagation()">
-        <input type="range" min="0" max="200" step="5" value="${g}"
-               aria-label="Level for ${p.name||'pad'}"
-               oninput="lvlLabel(this)" onchange="setGain('${n}',this.value)">
-        <span class="lvlval">${g}%</span>
-      </div>
-    </div>`;
-  }).join('');
-}
-
-// The level trim belongs to the SOUND, so it follows the instrument between pads.
-function presetKey(p){ return (p.type||'')+':'+(p.preset||p.name||''); }
-function padGain(p){ const v=(state.preset_gains||{})[presetKey(p)]; return v===undefined?100:v; }
-function lvlLabel(el){ el.parentNode.querySelector('.lvlval').textContent=el.value+'%'; }
-async function setGain(n,val){
-  await fetch('/api/gain',{method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify({pad:n,gain:+val})});
-  refresh();
-}
-
-function render(){
-  renderGrid('#akai-grid',  ['104','105','106','107'], state.akai_pad);
-  renderGrid('#casio-grid', ['100','101','102','103'], state.casio_pad);
-}
-
-async function tap(n){
-  await fetch('/api/activate',{method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify({pad:n})});
-  refresh();
-}
-
-async function openEdit(n){
-  editNote=n;
-  const num=parseInt(n);
-  const kb=num>=104?'Akai':'Casio';
-  $('#stitle').textContent=`Assign — ${kb} pad ${num>=104?num-103:num-99}`;
-  $('#search').value='';
-  if(!catalog.length) catalog=await fetch('/api/catalog').then(r=>r.json());
-  filter();
-  $('#overlay').classList.add('open');
-}
-
-function filter(){
-  const q=$('#search').value.toLowerCase();
-  $('#plist').innerHTML=catalog
-    .filter(p=>(p.name+' '+(p.bank||'')).toLowerCase().includes(q))
-    .slice(0,200)
-    .map(p=>{
-      const cls='pitem'+(p.itype==='setbfree'?' organ':p.itype==='zyn'?' zyn':p.itype==='fluid'?' fluid':p.itype==='bristol'?' bristol':'');
-      // preset value stored per engine: pianoteq→name, zyn→file path, fluid→GM program
-      const preset=p.itype==='pianoteq'?p.name:p.itype==='zyn'?(p.path||''):p.itype==='fluid'?(p.preset||''):p.itype==='bristol'?(p.preset||''):'';
-      return `<div class="${cls}" onclick="assign('${p.itype}','${esc(p.name)}','${esc(preset)}')">
-        <span>${p.name}</span><span class="bank">${p.bank||''}</span>
-      </div>`;
-    }).join('');
-}
-
-async function assign(itype,name,preset){
-  await fetch('/api/assign',{method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({pad:editNote,type:itype,preset,name})});
-  catalog=[];closeSheet();refresh();
-}
-
-async function clearPad(){
-  await fetch('/api/assign',{method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({pad:editNote,type:null,preset:'',name:''})});
-  closeSheet();refresh();
-}
-
-function closeSheet(){$('#overlay').classList.remove('open');editNote=null;}
-$('#overlay').addEventListener('click',e=>{if(e.target===$('#overlay'))closeSheet();});
-
-let swOpen=localStorage.getItem('sw-open')!=='false';
-function toggleSW(){swOpen=!swOpen;localStorage.setItem('sw-open',swOpen);applySwOpen();}
-function applySwOpen(){
-  $('#swbody').classList.toggle('open',swOpen);
-  $('#swarrow').textContent=swOpen?'▴':'▾';
-}
-async function renderSW(){
-  if(!catalog.length) catalog=await fetch('/api/catalog').then(r=>r.json());
-  const akaiPad=(state.pads||{})[state.akai_pad||''];
-  const activePreset=akaiPad?.preset||'';
-  const renderChips=(id,prefix)=>{
-    const el=$('#'+id);
-    el.innerHTML=catalog
-      .filter(p=>p.itype==='pianoteq'&&p.name.startsWith(prefix))
-      .map(p=>{
-        const label=p.name.slice(prefix.length).trim()||p.name;
-        return `<div class="chip${p.name===activePreset?' active':''}"
-          onclick="loadVariant('${esc(p.name)}')">${label}</div>`;
-      }).join('');
-  };
-  renderChips('ny-chips','NY Steinway D ');
-  renderChips('hb-chips','HB Steinway D ');
-  applySwOpen();
-}
-async function loadVariant(preset){
-  await fetch('/api/variant',{method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});
-  await refresh();
-}
-
-refresh();
-renderSW();
-setInterval(()=>{refresh().then(renderSW);},6000);
-</script></body></html>"""
+def read_static(name):
+    """(bytes, content_type) for a file under web/, cached in RAM by mtime.
+    Returns (None, None) for a missing file or any path-traversal attempt."""
+    name = name.lstrip("/") or "index.html"
+    fp = os.path.normpath(os.path.join(WEB_DIR, name))
+    if not (fp == WEB_DIR or fp.startswith(WEB_DIR + os.sep)):
+        return None, None
+    try:
+        mtime = os.stat(fp).st_mtime
+    except OSError:
+        return None, None
+    hit = _static_cache.get(name)
+    if hit and hit[0] == mtime:
+        data = hit[1]
+    else:
+        with open(fp, "rb") as f:
+            data = f.read()
+        _static_cache[name] = (mtime, data)
+    ext = os.path.splitext(name)[1]
+    return data, _STATIC_CT.get(ext, "application/octet-stream")
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path in ('/', '/index.html'):
-            self._send(200, 'text/html', PAGE.encode())
-        elif self.path == '/api/state':
+        path = self.path.split('?', 1)[0]
+        if path == '/api/state':
             with _lock:
                 data = json.dumps(config).encode()
             self._send(200, 'application/json', data)
-        elif self.path == '/api/catalog':
+        elif path == '/api/catalog':
             self._send(200, 'application/json',
                        json.dumps(get_preset_catalog()).encode())
+        elif path == '/api/pianoteq_params':
+            self._send(200, 'application/json',
+                       json.dumps(pianoteq_tone_state()).encode())
         else:
-            self._send(404, 'text/plain', b'Not found')
+            name = 'index.html' if path in ('/', '/index.html') else path
+            data, ct = read_static(name)
+            if data is None:
+                self._send(404, 'text/plain', b'Not found')
+            else:
+                # no-cache so a UI edit shows up on the next refresh (the assets
+                # are tiny and the RAM cache already spares the SD card); the
+                # server has no ETag/Last-Modified, so this re-sends the body.
+                self._send(200, ct, data, cache='no-cache')
 
     def do_POST(self):
         n    = int(self.headers.get('Content-Length', 0))
@@ -917,6 +902,87 @@ class Handler(BaseHTTPRequestHandler):
                 apply_volume(kb)   # hear the change immediately
             self._send(200, 'application/json', b'{}')
 
+        elif self.path == '/api/reverb':
+            # Per-preset reverb override for Pianoteq. reverb=null clears it back
+            # to Auto (the preset's authored reverb). Stored against the sound's
+            # identity, so it follows the instrument between pads.
+            note = body.get('pad', '')
+            rev  = body.get('reverb', None)
+            kb = active = None
+            with _lock:
+                pad = config['pads'].get(note)
+                if pad and pad.get('type') == 'pianoteq':
+                    key = _preset_key(pad)
+                    revmap = config.setdefault('preset_reverb', {})
+                    if rev is None:
+                        revmap.pop(key, None)
+                    else:
+                        revmap[key] = max(0, min(100, int(rev)))
+                    save_config()
+                    kb = "akai" if int(note or 0) in AKAI_PADS else "casio"
+                    active = config["akai_pad" if kb == "akai" else "casio_pad"] == note
+            if active:
+                if rev is None:
+                    activate_pad(kb, note)     # reload preset → restore authored reverb
+                else:
+                    _apply_pianoteq_for(kb)    # hear the change now (if it's the loaded preset)
+            self._send(200, 'application/json', b'{}')
+
+        elif self.path == '/api/pianoteq_param':
+            # Per-preset Pianoteq tone param (allowlisted). value=null clears to Auto.
+            note = body.get('pad', '')
+            pid  = body.get('id', '')
+            val  = body.get('value', None)
+            kb = active = None
+            if pid in PIANOTEQ_TONE_IDS:
+                with _lock:
+                    pad = config['pads'].get(note)
+                    if pad and pad.get('type') == 'pianoteq':
+                        key  = _preset_key(pad)
+                        pmap = config.setdefault('preset_params', {})
+                        d    = pmap.setdefault(key, {})
+                        if val is None:
+                            d.pop(pid, None)
+                            if not d:
+                                pmap.pop(key, None)
+                        else:
+                            d[pid] = max(0, min(100, int(val)))
+                        save_config()
+                        kb = "akai" if int(note or 0) in AKAI_PADS else "casio"
+                        active = config["akai_pad" if kb == "akai" else "casio_pad"] == note
+            if active:
+                if val is None:
+                    activate_pad(kb, note)     # reload → restore authored value
+                else:
+                    _apply_pianoteq_for(kb)    # live if this is the loaded preset
+            self._send(200, 'application/json', b'{}')
+
+        elif self.path == '/api/organ':
+            # Hammond registration/effects. field ∈ ORGAN_FIELDS; 'drawbars' takes
+            # a list of 9 ints (0-8), the discrete fields take their preset key.
+            note  = body.get('pad', '')
+            field = body.get('field', '')
+            value = body.get('value')
+            kb = active = None
+            if field in ORGAN_FIELDS:
+                with _lock:
+                    pad = config['pads'].get(note)
+                    if pad and pad.get('type') == 'setbfree':
+                        d = config.setdefault('preset_organ', {}).setdefault(_preset_key(pad), {})
+                        if field == 'drawbars':
+                            try:
+                                d['drawbars'] = [max(0, min(8, int(x))) for x in value][:9]
+                            except (TypeError, ValueError):
+                                pass
+                        else:
+                            d[field] = value
+                        save_config()
+                        kb = "akai" if int(note or 0) in AKAI_PADS else "casio"
+                        active = config["akai_pad" if kb == "akai" else "casio_pad"] == note
+            if active:
+                _apply_organ_for(kb)
+            self._send(200, 'application/json', b'{}')
+
         elif self.path == '/api/variant':
             preset = body.get('preset', '')
             if preset:
@@ -936,10 +1002,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, 'text/plain', b'Not found')
 
-    def _send(self, code, ct, body):
+    def _send(self, code, ct, body, cache=None):
         self.send_response(code)
         self.send_header('Content-Type', ct)
         self.send_header('Content-Length', str(len(body)))
+        if cache:
+            self.send_header('Cache-Control', cache)
         self.end_headers()
         self.wfile.write(body)
 
@@ -995,6 +1063,10 @@ def main():
         time.sleep(1)   # let engines load before setting volume
         apply_volume("akai",  apad.get("type"))
         apply_volume("casio", cpad.get("type"))
+        _apply_pianoteq_for("akai")
+        _apply_pianoteq_for("casio")
+        _apply_organ_for("akai")
+        _apply_organ_for("casio")
     threading.Thread(target=startup_preset, daemon=True).start()
 
     threading.Thread(
