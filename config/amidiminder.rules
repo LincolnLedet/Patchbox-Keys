@@ -1,0 +1,9 @@
+### amidiminder Rules — Pisound pedal
+
+# Block generic rtmidi client names from auto-connecting
+RtMidiIn Client <-x- *
+RtMidiOut Client -x-> *
+
+# Keyboards are routed via JACK MIDI through padmap.py — block ALSA-seq auto-connect
+"MPK Mini Mk II":* -x-> *
+"CASIO USB-MIDI":* -x-> *

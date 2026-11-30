@@ -137,8 +137,7 @@ instrument, and serves the web control panel.
   (`index.html`, `styles.css`, `app.js`) — no framework, no build step, no CDN, so
   it works offline on the field hotspot. padmap serves them via `read_static()`,
   which **caches each file in RAM by mtime** (a page load costs no SD reads after
-  the first hit) and blocks path traversal. `Cache-Control: max-age=3600` on
-  css/js, `no-cache` on index.html. Editing a web file just needs a browser
+  the first hit) and blocks path traversal. `Cache-Control: no-cache` on all static files. Editing a web file just needs a browser
   refresh (mtime changes → cache reloads); no padmap restart required.
 - **Layout:** pads *select* the sound (tap to activate, ✎ to assign); a **control
   card below each keyboard's grid** shows the active sound with **large touch
@@ -150,12 +149,16 @@ instrument, and serves the web control panel.
 
 **JACK MIDI topology** (pure JACK, no ALSA-seq routing):
 ```
-system:midi_capture_1..6  ──►  padmap_in:padmap_in
-                               (padmap.py processes MIDI)
-padmap_piano:padmap_piano  ──►  Pianoteq:midi_in
-padmap_organ:padmap_organ  ──►  setBfree:control
+system:midi_capture (MPK)        ──►  padmap_akai:padmap_akai
+system:midi_capture (KeyStudio)  ──►  padmap_casio:padmap_casio
+                                      (padmap.py routes by active pad)
+padmap_piano    ──►  Pianoteq:midi_in
+padmap_organ    ──►  setBfree:control
+padmap_fluid    ──►  fluidr3:midi_00
+padmap_zyn      ──►  zynaddsubfx:midi_input
+padmap_bristol  ──►  bristolody:midi_in
 ```
-A background thread checks connections every 60 s and calls `jack_connect`
+A background thread checks connections every 8 s and calls `jack_connect`
 only when a connection is actually missing (avoids the xruns that batching
 26 blind jack calls every 15s caused). Uses `rtmidi.API_UNIX_JACK` so the
 virtual ports appear directly in JACK (not ALSA-seq).
@@ -341,7 +344,8 @@ Rules in `/etc/amidiminder.rules`:
 MPK pad notes were remapped via SysEx from factory defaults (44–51) to 100–107
 so they sit above any keyboard note (MPK keys top out at 84 with OCT+). Written
 to MPK flash **program 1**; retained across power cycles as long as program 1 is
-selected. To re-apply: `python3 /tmp/mpk_remap.py`.
+selected. The original remap script lived in `/tmp` and is gone; if the MPK ever
+resets, redo the pad notes with the Akai MPK Mini editor.
 
 ## Installed sound software
 
@@ -367,7 +371,7 @@ To eliminate xrun static in Pianoteq grand piano playback:
     `/etc/systemd/journald.conf.d/99-audio-rt.conf` (logs in RAM only;
     cleared on reboot — check `journalctl -u jack.service` won't persist)
 - **jalv** (setBfree) started with `chrt --rr 79` for real-time scheduling
-- **Pianoteq voices** reduced to 16, voices_thresh to 55
+- **Pianoteq voices** capped (now 24, voices_thresh 70)
 
 ## Working on this device — notes
 
